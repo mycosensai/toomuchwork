@@ -3,6 +3,12 @@ apply plugin: 'com.android.application'
 android {
     namespace 'com.quietflow.app'
     compileSdkVersion 36
+
+    // Next.js static export lives under assets/public/_next — the default
+    // aapt ignoreAssetsPattern (<dir>_*) would silently strip it from the APK.
+    aaptOptions {
+        ignoreAssetsPattern ""
+    }
     
     defaultConfig {
         applicationId "com.quietflow.app"
