@@ -1,0 +1,48 @@
+{
+  "embedded_at": 1792077133395,
+  "note": "Static snapshot of APEX-SOL shared brain. App polls live data from DexScreener/GeckoTerminal for market data.",
+  "brain": {
+    "uptimeMs": 9796265,
+    "dataDir": "C:\\Users\\vdako\\apex-sol\\data",
+    "wallet": {
+      "address": "BDUXJDFN4EtnDYuMxtaC3XJ9kTU6PaZU2mHin5cHTN9x",
+      "sol": null,
+      "source": "C:\\Users\\vdako\\apex-sol",
+      "liveKey": false
+    },
+    "regime": {
+      "regime": "BULL",
+      "regimeSince": 1789971057318,
+      "regimeDurationMs": 2106076067,
+      "historySize": 200,
+      "outcomesSize": 200
+    },
+    "learning": {
+      "lessons": 1485,
+      "sampleDecided": 18473,
+      "winRate": 0.30227900178639094,
+      "highConfidence": 62,
+      "maxConfidence": 1
+    }
+  },
+  "regime": {
+    "regime": "BULL",
+    "regimeSince": 1789971057318,
+    "regimeDurationMs": 2106076070,
+    "historySize": 200,
+    "outcomesSize": 200
+  },
+  "learning": {
+    "lessons": 1485,
+    "sampleDecided": 18473,
+    "winRate": 0.30227900178639094,
+    "highConfidence": 62,
+    "maxConfidence": 1
+  },
+  "wallet": {
+    "address": "BDUXJDFN4EtnDYuMxtaC3XJ9kTU6PaZU2mHin5cHTN9x",
+    "sol": null,
+    "source": "C:\\Users\\vdako\\apex-sol",
+    "liveKey": false
+  }
+}

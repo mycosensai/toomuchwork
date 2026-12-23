@@ -1,29 +1,38 @@
-// ACHILLES — Unified Trading + Wallet + Buyback Command Center
-// Full canonical implementation. Zero dead code. Zero duplicates.
+// ACHILLES — Unified Trading + Wallet + Buyback + Market Command Center
 // Gold/obsidian cyberpunk UI with Roman coin branding.
-
-import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { api } from './api'
+//
+// Surfaces:
+//   overview   — live trading + shared brain + buyback protocol status
+//   charts     — TradingView-style candlesticks + indicators + TA readout
+//   market     — trending / new / top / gainers / search (click → chart)
+//   signals    — regime-fused signal ranking (shared brain + TA)
+//   analytics  — full measurement/math toolkit + position sizing
+//   agents     — fleet control with HUMAN-IN-THE-LOOP autonomy gates
+//   strategies — strategy enable/disable
+//   live       — live wallet + positions + exit health + event feed
+//   buyback    — Token-2022 buyback & burn (wallet-signed, real txs)
+//   launchpad  — token creation (wallet-signed, real txs)
+//   wallet     — connect wallet + SOL + SPL holdings + on-chain activity
+//   feed       — apex-sol token universe
+//   paperconfig — paper training config
+//   settings   — app settings
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { api, brainApi, detectMode } from './api'
 import PaperConfig from './PaperConfig'
-
-import { Connection, PublicKey, LAMPORTS_PER_SOL } from '@solana/web3.js'
+import { Connection, PublicKey } from '@solana/web3.js'
+import * as walletLib from './wallet'
+import * as protocol from './protocol'
+import * as ta from './ta'
+import CandlestickChart from './CandlestickChart'
+import LineChart, { IndicatorPanel } from './LineChart'
+import TokenTable from './TokenTable'
+import { PnlValue, Stat, Loading, SectionTitle, formatSol, formatTime, truncateAddress } from './ui.jsx'
 
 // ═══════════════════════════════════════════════════════════════
 // CONSTANTS
 // ═══════════════════════════════════════════════════════════════
 
-const TOKEN_2022 = new PublicKey('TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb')
-const ASSOCIATED_TOKEN_PROGRAM = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL')
-
-const DEFAULT_BUYBACK_CONFIG = {
-  rpcUrl: 'https://api.mainnet-beta.solana.com',
-  programId: '3rbrhfWw3ZyiYrPgMG8VbLF8cEptUjAbZJaFBtMKbDVc',
-  buyback: { amount: 10000, thresholdSol: 1.0, minLiquidityUsd: 10000, slippageBps: 100 },
-  burn: { amount: 1000, weightPositionId: '0' },
-  arbitrage: { enabled: false, amount: 500, maxSlippageBps: 50 },
-}
-
-const WALLET_TYPES = ['phantom', 'solflare']
+const WALLET_TYPES = ['phantom', 'solflare', 'backpack', 'glow']
 
 const TRADING_AGENTS = [
   { id: 'whbAccumulation', name: 'WHB Accumulation', desc: 'Smart accumulation strategy for high-value wallets', status: 'active' },
@@ -44,80 +53,15 @@ const TRADING_STRATEGIES_DATA = [
   { id: 'swingTrader', name: 'Swing Trader', desc: 'Multi-day swing with logbook tracking', status: 'inactive' },
 ]
 
-// ═══════════════════════════════════════════════════════════════
-// PURE HELPERS
-// ═══════════════════════════════════════════════════════════════
-
-function findStatePda(programId) {
-  return PublicKey.findProgramAddressSync([Buffer.from('state')], programId)[0]
+// Human-in-the-loop autonomy ladder — every agent action passes a gate.
+const AUTONOMY_LEVELS = {
+  observe: { label: 'OBSERVE', desc: 'Agent analyzes only — never proposes a trade', color: '#8a8a9a' },
+  suggest: { label: 'SUGGEST', desc: 'Agent queues a proposed trade for human approval', color: '#4dd0e1' },
+  approve: { label: 'APPROVE', desc: 'Agent stages the tx — one tap executes via wallet', color: '#ffb300' },
+  auto:    { label: 'AUTO',    desc: 'Agent executes within hard limits — no prompt', color: '#3ddc97' },
 }
 
-function formatSol(sol) {
-  if (sol == null || isNaN(sol)) return '—'
-  return Number(sol).toFixed(4)
-}
-
-function formatPct(pct) {
-  if (pct == null || isNaN(pct)) return '—'
-  const n = Number(pct)
-  return (n >= 0 ? '+' : '') + n.toFixed(2) + '%'
-}
-
-function formatTime(ts) {
-  if (!ts) return '—'
-  try { return new Date(ts).toLocaleTimeString() } catch { return '—' }
-}
-
-function truncateAddress(addr, head = 8, tail = 6) {
-  const s = addr?.toBase58 ? addr.toBase58() : String(addr)
-  if (s.length <= head + tail + 3) return s
-  return `${s.slice(0, head)}…${s.slice(-tail)}`
-}
-
-function isValidMint(address) {
-  try { new PublicKey(address); return true } catch { return false }
-}
-
-function escapeHtml(str) {
-  if (!str) return ''
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-}
-
-// ═══════════════════════════════════════════════════════════════
-// PRESENTATIONAL COMPONENTS
-// ═══════════════════════════════════════════════════════════════
-
-function PnlValue({ value }) {
-  if (value == null || isNaN(value)) return <span className="flat">—</span>
-  const n = Number(value)
-  const cls = n > 0 ? 'up' : n < 0 ? 'down' : 'flat'
-  return <span className={cls}>{formatPct(n)}</span>
-}
-
-function Stat({ label, value, hint }) {
-  return (
-    <div className="stat">
-      <div className="label">{label}</div>
-      <div className="value">{value}</div>
-      {hint && <div className="hint">{hint}</div>}
-    </div>
-  )
-}
-
-function Loading() {
-  return (
-    <div className="loading">
-      <div className="spinner" />
-      <span>Loading...</span>
-    </div>
-  )
-}
-
-function SectionTitle({ icon, title }) {
-  return (
-    <h2><span className="section-icon">{icon}</span> {title}</h2>
-  )
-}
+const TIMEFRAME_BUTTONS = ['5m', '15m', '1h', '4h', '1d']
 
 // ═══════════════════════════════════════════════════════════════
 // POLLING HOOK — with cancellation, proper cleanup
@@ -133,7 +77,6 @@ function usePolling(fn, interval = 3000) {
   useEffect(() => {
     let cancelled = false
     let timer
-
     const tick = async () => {
       try {
         const d = await fnRef.current()
@@ -144,14 +87,385 @@ function usePolling(fn, interval = 3000) {
         if (!cancelled) setLoading(false)
       }
     }
-
     tick()
     timer = setInterval(tick, interval)
-
     return () => { cancelled = true; clearInterval(timer) }
   }, [interval])
 
   return { data, error, loading }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// SWAP PANEL — Jupiter-style quote + wallet execution
+// ═══════════════════════════════════════════════════════════════
+
+const SOL_MINT = 'So11111111111111111111111111111111111111112'
+const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+const BONK_MINT = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'
+const JUP_MINT = 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN'
+const POPCAT_MINT = '7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr'
+const WIF_MINT = 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm'
+const ORCA_MINT = 'orcaEKTdK7LKz57vaAYr9QeNsVEPfiw9QemQRD317B'
+
+const POPULAR_TOKENS = [
+  { mint: SOL_MINT, symbol: 'SOL', name: 'Solana', decimals: 9 },
+  { mint: USDC_MINT, symbol: 'USDC', name: 'USD Coin', decimals: 6 },
+  { mint: BONK_MINT, symbol: 'BONK', name: 'Bonk', decimals: 5 },
+  { mint: JUP_MINT, symbol: 'JUP', name: 'Jupiter', decimals: 6 },
+  { mint: POPCAT_MINT, symbol: 'POPCAT', name: 'Popcat', decimals: 9 },
+  { mint: WIF_MINT, symbol: 'WIF', name: 'dogwifhat', decimals: 6 },
+  { mint: ORCA_MINT, symbol: 'ORCA', name: 'Orca', decimals: 6 },
+]
+
+function SwapPanel({ wallet, walletProvider }) {
+  const [fromMint, setFromMint] = useState(SOL_MINT)
+  const [toMint, setToMint] = useState(BONK_MINT)
+  const [amountSol, setAmountSol] = useState('0.1')
+  const [slippage, setSlippage] = useState(50)
+  const [quote, setQuote] = useState(null)
+  const [quoteLoading, setQuoteLoading] = useState(false)
+  const [swapMsg, setSwapMsg] = useState('')
+  const [swapping, setSwapping] = useState(false)
+
+  const fetchQuote = useCallback(async () => {
+    setQuoteLoading(true)
+    setQuote(null)
+    try {
+      const fromToken = POPULAR_TOKENS.find((t) => t.mint === fromMint)
+      const decimals = fromToken?.decimals || 9
+      const amountLamports = BigInt(Math.round(Number(amountSol) * 10 ** decimals))
+      const q = await brainApi.swapQuote(fromMint, toMint, amountLamports.toString(), slippage)
+      setQuote(q)
+    } catch (e) {
+      setSwapMsg(`Quote failed: ${e.message}`)
+    } finally {
+      setQuoteLoading(false)
+    }
+  }, [fromMint, toMint, amountSol, slippage])
+
+  const executeSwap = useCallback(async () => {
+    if (!wallet) { setSwapMsg('Connect wallet first', 'err'); return }
+    if (!quote) { setSwapMsg('Get a quote first', 'err'); return }
+    setSwapping(true)
+    setSwapMsg('Opening Jupiter in your wallet to execute…')
+    try {
+      // Open Jupiter with the swap params — user confirms in their wallet
+      const fromToken = POPULAR_TOKENS.find((t) => t.mint === fromMint)
+      const decimals = fromToken?.decimals || 9
+      const params = new URLSearchParams({
+        inputMint: fromMint,
+        outputMint: toMint,
+        amount: BigInt(Math.round(Number(amountSol) * 10 ** decimals)).toString(),
+        slippageBps: String(slippage),
+      })
+      window.open(`https://jup.ag/swap/${fromMint}/${toMint}?${params}`, '_blank')
+      setSwapMsg('Jupiter opened in a new tab. Confirm the swap there — your wallet signs the tx.')
+    } catch (e) {
+      setSwapMsg(`Swap error: ${e.message}`)
+    } finally {
+      setSwapping(false)
+    }
+  }, [wallet, quote, fromMint, toMint, amountSol, slippage])
+
+  return (
+    <>
+      <section className="card">
+        <SectionTitle icon="🔄" title="Swap (Jupiter Routing)" />
+        <p style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 16 }}>
+          Get a live price quote, then execute via Jupiter in your wallet. Your wallet always signs — the app never holds keys.
+        </p>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12, marginBottom: 12 }}>
+          <div>
+            <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>FROM</label>
+            <select value={fromMint} onChange={(e) => setFromMint(e.target.value)} style={{ width: '100%' }}>
+              {POPULAR_TOKENS.map((t) => (
+                <option key={t.mint} value={t.mint}>{t.symbol} — {t.name}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>TO</label>
+            <select value={toMint} onChange={(e) => setToMint(e.target.value)} style={{ width: '100%' }}>
+              {POPULAR_TOKENS.map((t) => (
+                <option key={t.mint} value={t.mint}>{t.symbol} — {t.name}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>AMOUNT ({POPULAR_TOKENS.find((t) => t.mint === fromMint)?.symbol || 'TOKEN'})</label>
+            <input type="number" step="0.01" min="0.001" value={amountSol} onChange={(e) => setAmountSol(e.target.value)} />
+          </div>
+          <div>
+            <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>SLIPPAGE (BPS)</label>
+            <input type="number" step="10" min="10" max="500" value={slippage} onChange={(e) => setSlippage(Number(e.target.value))} />
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 12 }}>
+          <button className="btn btn-gold" disabled={quoteLoading} onClick={fetchQuote}>
+            {quoteLoading ? 'Quoting…' : 'Get Quote'}
+          </button>
+          <button className="btn btn-obsidian" disabled={!quote || swapping} onClick={executeSwap}>
+            {swapping ? '…' : 'Execute via Jupiter'}
+          </button>
+        </div>
+        {quote && (
+          <div className="grid" style={{ marginBottom: 12 }}>
+            <Stat label="Rate" value={`1 SOL = ${quote.outAmount?.toFixed(4)}`} hint={`USD $${quote.outPriceUsd?.toFixed(4)}`} />
+            <Stat label="Min Out" value={quote.minOut?.toFixed(4)} hint={`slippage ${slippage}bps`} />
+            <Stat label="Liquidity" value={`$${(quote.outLiquidityUsd / 1e6).toFixed(1)}M`} hint={quote.source} />
+          </div>
+        )}
+        {swapMsg && (
+          <pre style={{ fontSize: 12, color: swapMsg.startsWith('Quote failed') || swapMsg.startsWith('Swap error') ? 'var(--red)' : 'var(--green)', whiteSpace: 'pre-wrap' }}>{swapMsg}</pre>
+        )}
+      </section>
+    </>
+  )
+}
+
+// ═══════════════════════════════════════════════════════════════
+// WATCHLIST PANEL — track tokens, quick-add from trending
+// ═══════════════════════════════════════════════════════════════
+
+function WatchlistPanel({ trending, signals, selectedPool, onSelectPool }) {
+  const [watchlist, setWatchlist] = useState([])
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    brainApi.getWatchlist().then((j) => setWatchlist(j.items || [])).finally(() => setLoading(false))
+  }, [])
+
+  const add = async (item) => {
+    const j = await brainApi.addToWatchlist(item)
+    setWatchlist(j.items || [])
+  }
+
+  const remove = async (pool) => {
+    const j = await brainApi.removeFromWatchlist(pool)
+    setWatchlist(j.items || [])
+  }
+
+  const trendingNotWatchlisted = (trending || [])
+    .filter((t) => !watchlist.find((w) => w.pool === t.pool))
+    .slice(0, 10)
+
+  return (
+    <>
+      <section className="card">
+        <SectionTitle icon="⭐" title={`Watchlist (${watchlist.length})`} />
+        {loading ? (
+          <Loading label="Loading watchlist…" />
+        ) : watchlist.length === 0 ? (
+          <p style={{ fontSize: 12, color: 'var(--muted)' }}>No tokens in watchlist. Add from trending below.</p>
+        ) : (
+          <table>
+            <thead><tr><th>Token</th><th>Added</th><th></th></tr></thead>
+            <tbody>
+              {watchlist.map((w) => (
+                <tr key={w.pool}>
+                  <td style={{ fontWeight: 600 }}>{w.symbol}</td>
+                  <td style={{ fontSize: 11, color: 'var(--muted)' }}>{w.addedAt ? new Date(w.addedAt).toLocaleDateString() : '—'}</td>
+                  <td>
+                    <button className="btn btn-obsidian" style={{ fontSize: 9, padding: '2px 8px' }} onClick={() => remove(w.pool)}>Remove</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </section>
+
+      <section className="card">
+        <SectionTitle icon="📡" title="Quick Add — Trending" />
+        <TokenTable
+          tokens={trendingNotWatchlisted}
+          onSelect={(t) => { add({ pool: t.pool, symbol: t.symbol, tokenAddress: t.tokenAddress }); onSelectPool(t.pool) }}
+          selectedPool={selectedPool}
+          emptyText="No trending tokens"
+        />
+      </section>
+    </>
+  )
+}
+
+// ═══════════════════════════════════════════════════════════════
+// TRADE PANEL — model config, trade settings, Hermes agent trigger
+// ═══════════════════════════════════════════════════════════════
+
+const NOUS_FREE_MODELS = [
+  { id: 'nous/tencent/hy3:free', name: 'Tencent HY3 (free)', provider: 'Nous Portal' },
+  { id: 'upstage/solar-mini4:free', name: 'Solar Mini 4 (free)', provider: 'Nous Portal' },
+  { id: 'nous/meta-llama/llama-4-scout-17b-16e-instruct:free', name: 'Llama 4 Scout (free)', provider: 'Nous Portal' },
+  { id: 'nous/deepseek/deepseek-r1:free', name: 'DeepSeek R1 (free)', provider: 'Nous Portal' },
+  { id: 'nous/google/gemini-2.0-flash:free', name: 'Gemini 2.0 Flash (free)', provider: 'Nous Portal' },
+];
+
+function TradePanel({ wallet }) {
+  const [config, setConfig] = useState({
+    LLM_MODEL: 'nous/tencent/hy3:free',
+    PAPER_MODE: true,
+    MAX_POSITIONS: 3,
+    PAPER_BANKROLL_SOL: 10,
+    PAPER_BASE_POSITION_SOL: 0.1,
+    PAPER_MIN_RATING: 5,
+    PAPER_MIN_CONV: 50,
+    PAPER_MIN_LIQ_USD: 5000,
+    PAPER_MIN_MCAP_USD: 10000,
+    PAPER_TP_PCT: 50,
+    PAPER_SL_PCT: 20,
+    PAPER_MAX_ENTRY_CHANGE5M: 30,
+    PAPER_VOL_SURGE_MIN: 2,
+  })
+  const [models, setModels] = useState(NOUS_FREE_MODELS)
+  const [saving, setSaving] = useState(false)
+  const [saveMsg, setSaveMsg] = useState('')
+  const [mode, setMode] = useState('detecting')
+  const [hermesMsg, setHermesMsg] = useState('')
+  const [hermesRunning, setHermesRunning] = useState(false)
+
+  useEffect(() => {
+    brainApi.getConfig().then((cfg) => {
+      if (cfg && Object.keys(cfg).length) setConfig((prev) => ({ ...prev, ...cfg }))
+    }).catch(() => {})
+    brainApi.getModels().then((m) => {
+      if (m.models?.length) setModels(m.models)
+    }).catch(() => {})
+    // Detect mode
+    detectMode().then((m) => setMode(m)).catch(() => setMode('standalone'))
+  }, [])
+
+  const update = (key, value) => setConfig((prev) => ({ ...prev, [key]: value }))
+
+  const save = async () => {
+    setSaving(true)
+    setSaveMsg('Saving...')
+    try {
+      await brainApi.setConfig(config)
+      setSaveMsg('Saved ✓')
+    } catch (e) {
+      setSaveMsg(`Save failed: ${e.message}`)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const startHermes = async () => {
+    if (!wallet) { setHermesMsg('Connect wallet first', true); return }
+    setHermesRunning(true)
+    setHermesMsg('Sending trade command to Hermes agent...')
+    try {
+      await brainApi.controlTrade({ action: 'start', wallet: wallet.toBase58() })
+      setHermesMsg('Hermes agent triggered — check your terminal for trading activity')
+    } catch (e) {
+      setHermesMsg(`Hermes trigger failed: ${e.message}`)
+    } finally {
+      setHermesRunning(false)
+    }
+  }
+
+  const stopHermes = async () => {
+    setHermesRunning(true)
+    setHermesMsg('Stopping Hermes agent...')
+    try {
+      await brainApi.controlTrade({ action: 'stop' })
+      setHermesMsg('Hermes agent stopped')
+    } catch (e) {
+      setHermesMsg(`Stop failed: ${e.message}`)
+    } finally {
+      setHermesRunning(false)
+    }
+  }
+
+  const NumberField = ({ k, label, step = 1, min = 0, max = 999999 }) => (
+    <div>
+      <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>{label}</label>
+      <input type="number" step={step} min={min} max={max} value={config[k]} onChange={(e) => update(k, Number(e.target.value))} />
+    </div>
+  )
+
+  return (
+    <>
+      <section className="card">
+        <SectionTitle icon="⚙" title={`Trade Config · Mode: ${mode.toUpperCase()}`} />
+        <p style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 12 }}>
+          {mode === 'pc'
+            ? 'Connected to APEX-SOL — changes apply live to the trading engine.'
+            : 'Standalone mode — config saved locally. Connect to PC for live trading.'}
+        </p>
+
+        <div style={{ fontSize: 11, color: 'var(--gold)', marginBottom: 8, fontWeight: 700 }}>LLM MODEL (Nous Portal free only)</div>
+        <div style={{ marginBottom: 16 }}>
+          <select value={config.LLM_MODEL} onChange={(e) => update('LLM_MODEL', e.target.value)} style={{ width: '100%', maxWidth: 400 }}>
+            {models.map((m) => (
+              <option key={m.id} value={m.id}>{m.name} — {m.provider}</option>
+            ))}
+          </select>
+          <div style={{ fontSize: 10, color: 'var(--muted)', marginTop: 4 }}>
+            Only Nous Portal free models are allowed. Paid models are blocked by a code guard.
+          </div>
+        </div>
+
+        <div style={{ fontSize: 11, color: 'var(--gold)', marginBottom: 8, fontWeight: 700 }}>TRADING MODE</div>
+        <div style={{ marginBottom: 16 }}>
+          <label className="toggle">
+            <input type="checkbox" checked={config.PAPER_MODE} onChange={(e) => update('PAPER_MODE', e.target.checked)} />
+            <span className="tk" />
+            <span className="tlab">{config.PAPER_MODE ? 'PAPER (safe)' : 'LIVE (real SOL)'}</span>
+          </label>
+        </div>
+
+        <div style={{ fontSize: 11, color: 'var(--gold)', marginBottom: 8, fontWeight: 700 }}>POSITION SIZING</div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12, marginBottom: 16 }}>
+          <NumberField k="MAX_POSITIONS" label="MAX POSITIONS" min={1} max={10} />
+          <NumberField k="PAPER_BANKROLL_SOL" label="BANKROLL (SOL)" step={0.1} />
+          <NumberField k="PAPER_BASE_POSITION_SOL" label="BASE SIZE (SOL)" step={0.01} />
+        </div>
+
+        <div style={{ fontSize: 11, color: 'var(--gold)', marginBottom: 8, fontWeight: 700 }}>ENTRY GATES</div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12, marginBottom: 16 }}>
+          <NumberField k="PAPER_MIN_RATING" label="MIN RATING" step={0.5} />
+          <NumberField k="PAPER_MIN_CONV" label="MIN CONVICTION" step={1} />
+          <NumberField k="PAPER_MIN_LIQ_USD" label="MIN LIQUIDITY ($)" step={500} />
+          <NumberField k="PAPER_MIN_MCAP_USD" label="MIN MCAP ($)" step={1000} />
+          <NumberField k="PAPER_VOL_SURGE_MIN" label="MIN VOL SURGE (×)" step={0.5} />
+          <NumberField k="PAPER_MAX_ENTRY_CHANGE5M" label="MAX 5M MOVE (%)" step={5} />
+        </div>
+
+        <div style={{ fontSize: 11, color: 'var(--gold)', marginBottom: 8, fontWeight: 700 }}>EXITS</div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12, marginBottom: 16 }}>
+          <NumberField k="PAPER_TP_PCT" label="TAKE PROFIT (%)" step={5} />
+          <NumberField k="PAPER_SL_PCT" label="STOP LOSS (%)" step={5} />
+        </div>
+
+        <div style={{ display: 'flex', gap: 10, marginBottom: 12 }}>
+          <button className="btn btn-gold" disabled={saving} onClick={save}>
+            {saving ? 'Saving…' : 'Save Config'}
+          </button>
+        </div>
+        {saveMsg && (
+          <div style={{ fontSize: 12, color: saveMsg.includes('failed') ? 'var(--red)' : 'var(--green)', marginBottom: 12 }}>{saveMsg}</div>
+        )}
+      </section>
+
+      <section className="card">
+        <SectionTitle icon="🤖" title="Hermes Agent Control" />
+        <p style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 12 }}>
+          Trigger the Hermes agent to start/stop trading from your phone. The agent uses the config above and runs on Nous Portal free models only.
+        </p>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          <button className="btn btn-gold" disabled={hermesRunning} onClick={startHermes}>
+            {hermesRunning ? '…' : 'Start Hermes Trading'}
+          </button>
+          <button className="btn btn-red" disabled={hermesRunning} onClick={stopHermes}>
+            {hermesRunning ? '…' : 'Stop Hermes Trading'}
+          </button>
+        </div>
+        {hermesMsg && (
+          <div style={{ fontSize: 12, color: hermesMsg.includes('failed') ? 'var(--red)' : 'var(--green)', marginTop: 12, whiteSpace: 'pre-wrap' }}>{hermesMsg}</div>
+        )}
+      </section>
+    </>
+  )
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -167,51 +481,120 @@ export default function App() {
 
   // ── Wallet ──
   const [wallet, setWallet] = useState(null)
+  const [walletProvider, setWalletProvider] = useState(null)
   const [walletType, setWalletType] = useState('')
   const [balance, setBalance] = useState(null)
   const [walletLoading, setWalletLoading] = useState(false)
+  const [availableWallets, setAvailableWallets] = useState([])
+
+  // ── Connection (shared RPC) ──
+  const connection = useMemo(
+    () => new Connection('https://api.mainnet-beta.solana.com', 'confirmed'),
+    [],
+  )
 
   // ── Buyback / Burn ──
-  const [buybackConfig, setBuybackConfig] = useState(DEFAULT_BUYBACK_CONFIG)
   const [protocolState, setProtocolState] = useState(null)
   const [buybackMsg, setBuybackMsg] = useState({ text: '' })
   const [actionLoading, setActionLoading] = useState(false)
-
-  // ── Buyback auto-mode toggle ──
   const [buybackAuto, setBuybackAuto] = useState(false)
-  // ── Settings state ──
-  const [settings, setSettings] = useState({
-    bridgeUrl: 'http://127.0.0.1:8787',
-    pollingInterval: 3000,
-    maxPositions: 3,
-    autoResume: 'yes',
-    theme: 'cyberpunk',
-    compactMode: 'no',
-    scanlines: 'on',
-    walletConfirm: true,
-    antiTopGate: true,
-    dumpBan: true,
-    paperMode: true,
-  })
-  // ── Trading strategies (state-managed) ──
+  const [buybackMint, setBuybackMint] = useState('')
+  const [buybackAmount, setBuybackAmount] = useState('1000')
+  const [mintMeta, setMintMeta] = useState(null)
+
+  // ── Strategies ──
   const [tradingStrategies, setTradingStrategies] = useState(TRADING_STRATEGIES_DATA)
 
-  // ── Token creation launchpad ──
+  // ── Human-in-the-loop agent controls ──
+  const [agentAutonomy, setAgentAutonomy] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('achilles.autonomy') || '{}') } catch { return {} }
+  })
+  const [proposals, setProposals] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('achilles.proposals') || '[]') } catch { return [] }
+  })
+  const autonomyOf = (id) => agentAutonomy[id] || 'suggest'
+  const setAutonomy = (id, level) => {
+    const next = { ...agentAutonomy, [id]: level }
+    setAgentAutonomy(next)
+    localStorage.setItem('achilles.autonomy', JSON.stringify(next))
+  }
+  const persistProposals = (list) => {
+    setProposals(list)
+    localStorage.setItem('achilles.proposals', JSON.stringify(list))
+  }
+
+  // ── Launchpad ──
   const [launchpadName, setLaunchpadName] = useState('')
   const [launchpadTicker, setLaunchpadTicker] = useState('')
   const [launchpadSupply, setLaunchpadSupply] = useState('1000000')
   const [launchpadDecimals, setLaunchpadDecimals] = useState(9)
   const [launchpadMsg, setLaunchpadMsg] = useState({ text: '' })
   const [launchpadLoading, setLaunchpadLoading] = useState(false)
+  const [launchedMint, setLaunchedMint] = useState(null)
+
+  // ── Charts / Market ──
+  const [selectedPool, setSelectedPool] = useState(null)
+  const [selectedSymbol, setSelectedSymbol] = useState('')
+  const [timeframe, setTimeframe] = useState('5m')
+  const [showSMA, setShowSMA] = useState(true)
+  const [showEMA, setShowEMA] = useState(true)
+  const [showBB, setShowBB] = useState(false)
+  const [marketMode, setMarketMode] = useState('trending')
+  const [searchQuery, setSearchQuery] = useState('')
+
+  // ── Analytics inputs ──
+  const [calcWinRate, setCalcWinRate] = useState(55)
+  const [calcAvgWin, setCalcAvgWin] = useState(0.8)
+  const [calcAvgLoss, setCalcAvgLoss] = useState(0.3)
+  const [calcBankroll, setCalcBankroll] = useState(10)
 
   // ── APEX bridge polling ──
-  const { data: live, loading: liveLoading } = usePolling(api.getLive, 3000)
+  const { data: live } = usePolling(api.getLive, 3000)
   const { data: paper } = usePolling(api.getPaper, 5000)
-  const { data: strategy } = usePolling(api.getStrategy, 10000)
   const { data: exits } = usePolling(api.getExits, 5000)
   const { data: events } = usePolling(() => api.getEvents(30), 3000)
   const { data: feed } = usePolling(api.getFeed, 3000)
-  const { data: fleet } = usePolling(api.getFleet, 5000)
+  const { data: brain } = usePolling(brainApi.getSnapshot, 5000)
+
+  // ── Market data polling ──
+  const { data: trending } = usePolling(brainApi.getTrending, 30000)
+  const { data: newPools } = usePolling(brainApi.getNew, 30000)
+  const { data: topPools } = usePolling(brainApi.getTop, 30000)
+  const { data: gainers } = usePolling(brainApi.getGainers, 30000)
+  const { data: signals } = usePolling(brainApi.getSignals, 30000)
+  const { data: chainStatus } = usePolling(brainApi.chainStatus, 15000)
+  const { data: searchResults } = usePolling(
+    () => (searchQuery.trim().length >= 2 ? brainApi.search(searchQuery.trim()) : Promise.resolve(null)),
+    15000,
+  )
+
+  // ── Candles for selected pool ──
+  const { data: candleData, loading: candlesLoading } = usePolling(
+    () => (selectedPool ? brainApi.getCandles(selectedPool, timeframe, 120) : Promise.resolve(null)),
+    30000,
+  )
+  const candles = candleData?.candles || null
+  const analysis = candleData?.analysis || null
+
+  // ── Wallet token holdings (on-chain) ──
+  const [holdings, setHoldings] = useState([])
+  const [activity, setActivity] = useState([])
+  useEffect(() => {
+    if (!wallet) { setHoldings([]); setActivity([]); return }
+    let cancelled = false
+    const load = async () => {
+      try {
+        const [tok, act] = await Promise.all([
+          brainApi.chainTokens(wallet.toBase58()),
+          brainApi.chainActivity(wallet.toBase58(), 15),
+        ])
+        if (!cancelled) { setHoldings(tok.tokens || []); setActivity(act.signatures || []) }
+      } catch (_) { /* service offline */ }
+    }
+    load()
+    const id = setInterval(load, 30000)
+    return () => { cancelled = true; clearInterval(id) }
+  }, [wallet])
 
   // ── Bridge health check ──
   useEffect(() => {
@@ -223,173 +606,270 @@ export default function App() {
     return () => { cancelled = true; clearInterval(id) }
   }, [])
 
-  // ── Wallet connect ──
+  // ── Wallet detection (poll briefly at boot for late injection) ──
+  useEffect(() => {
+    const detect = () => setAvailableWallets(walletLib.listAvailableWallets())
+    detect()
+    const t1 = setTimeout(detect, 600)
+    const t2 = setTimeout(detect, 1500)
+    return () => { clearTimeout(t1); clearTimeout(t2) }
+  }, [])
+
+  // ── Eager reconnect if the wallet is still trusted ──
+  useEffect(() => {
+    let cancelled = false
+    const last = localStorage.getItem('achilles.wallet')
+    if (!last) return
+    ;(async () => {
+      const addr = await walletLib.eagerConnect(last)
+      if (cancelled || !addr) return
+      try {
+        const provider = walletLib.detectProvider(last)
+        setWallet(new PublicKey(addr))
+        setWalletProvider(provider)
+        setWalletType(last)
+        const bal = await walletLib.fetchSolBalance(connection, new PublicKey(addr))
+        setBalance(bal)
+      } catch (_) {}
+    })()
+    return () => { cancelled = true }
+  }, [connection])
+
+  // ── Subscribe to wallet account/disconnect changes ──
+  useEffect(() => {
+    if (!walletProvider) return
+    const unsub = walletLib.subscribe(walletProvider, {
+      onAccountChange: async (pk) => {
+        if (!pk) { handleDisconnect(); return }
+        try {
+          const addr = pk.toString ? pk.toString() : pk
+          setWallet(new PublicKey(addr))
+          const bal = await walletLib.fetchSolBalance(connection, new PublicKey(addr))
+          setBalance(bal)
+        } catch (_) {}
+      },
+      onDisconnect: () => handleDisconnect(),
+    })
+    return () => { try { unsub && unsub() } catch (_) {} }
+  }, [walletProvider, connection])
+
+  // ═══════════════════════════════════════════════════════════════
+  // WALLET
+  // ═══════════════════════════════════════════════════════════════
+
   const connectWallet = useCallback(async (type) => {
-    if (!WALLET_TYPES.includes(type)) return
     setWalletLoading(true)
     setBuybackMsg({ text: '' })
-
     try {
-      let provider
-      if (type === 'phantom' && window.solana?.isPhantom) {
-        provider = window.solana
-      } else if (type === 'solflare' && window.solflare?.isSolflare) {
-        provider = window.solflare
-      } else {
-        window.open(type === 'phantom' ? 'https://phantom.app/' : 'https://solflare.com/', '_blank')
-        return
-      }
-
-      // Disconnect any existing wallet first
-      if (provider.disconnect) {
-        try { await provider.disconnect() } catch {}
-      }
-
-      const resp = await provider.connect()
-      const pk = new PublicKey(resp.publicKey.toString())
-      setWallet(pk)
-      setWalletType(type)
-
-      // Fetch balance immediately
-      const conn = new Connection(buybackConfig.rpcUrl, 'confirmed')
-      const bal = await conn.getBalance(pk)
-      setBalance(bal / LAMPORTS_PER_SOL)
+      const { publicKey, provider, name } = await walletLib.connect(type)
+      setWallet(publicKey)
+      setWalletProvider(provider)
+      setWalletType(name)
+      localStorage.setItem('achilles.wallet', name)
+      const bal = await walletLib.fetchSolBalance(connection, publicKey)
+      setBalance(bal)
+      setBuybackMsg({ text: `Connected ${name}: ${truncateAddress(publicKey, 10, 8)}` })
     } catch (e) {
       setBuybackMsg({ text: `Wallet error: ${e.message}`, err: true })
     } finally {
       setWalletLoading(false)
     }
-  }, [buybackConfig.rpcUrl])
+  }, [connection])
 
-  // ── Wallet disconnect ──
-  const disconnectWallet = useCallback(async () => {
-    try {
-      const provider = walletType === 'phantom' ? window.solana : window.solflare
-      if (provider?.disconnect) await provider.disconnect()
-    } catch (e) {
-      setBuybackMsg({ text: `Disconnect: ${e.message}`, err: true })
-    }
+  const handleDisconnect = useCallback(async () => {
+    try { await walletLib.disconnect(walletProvider, walletType) } catch (_) {}
+    localStorage.removeItem('achilles.wallet')
     setWallet(null)
+    setWalletProvider(null)
     setWalletType('')
     setBalance(null)
-  }, [setBuybackMsg])
+    setMintMeta(null)
+  }, [walletProvider, walletType])
 
-  // ── Protocol state refresh ──
-  const refreshProtocol = useCallback(async () => {
-    try {
-      const conn = new Connection(buybackConfig.rpcUrl, 'confirmed')
-      const pid = new PublicKey(buybackConfig.programId)
-      const statePda = findStatePda(pid)
-      const accountInfo = await conn.getAccountInfo(statePda)
-      if (!accountInfo) { setProtocolState(null); return }
-      setProtocolState({ exists: true, pubkey: statePda.toBase58() })
-    } catch (e) {
-      setBuybackMsg({ text: `Protocol refresh: ${e.message}`, err: true })
-    }
-  }, [buybackConfig.rpcUrl, buybackConfig.programId])
-
-  // ── Wallet balance refresh ──
   const refreshWallet = useCallback(async () => {
     if (!wallet) return
     try {
-      const conn = new Connection(buybackConfig.rpcUrl, 'confirmed')
-      const bal = await conn.getBalance(wallet)
-      setBalance(bal / LAMPORTS_PER_SOL)
+      const bal = await walletLib.fetchSolBalance(connection, wallet)
+      setBalance(bal)
     } catch (e) {
       setBuybackMsg({ text: `Balance refresh: ${e.message}`, err: true })
     }
-  }, [wallet, buybackConfig.rpcUrl])
+  }, [wallet, connection])
 
-  // ── Auto-refresh protocol ──
-  useEffect(() => { refreshProtocol() }, [refreshProtocol])
-
-  // ── Auto-refresh wallet balance ──
   useEffect(() => {
+    if (!wallet) return
     refreshWallet()
-    const id = setInterval(refreshWallet, 10000)
+    const id = setInterval(refreshWallet, 15000)
     return () => clearInterval(id)
-  }, [refreshWallet])
+  }, [wallet, refreshWallet])
 
-  // ── Buyback action runner ──
-  const runBuyback = useCallback(async (label, fn) => {
+  // ═══════════════════════════════════════════════════════════════
+  // HUMAN-IN-THE-LOOP — proposal gate
+  // ═══════════════════════════════════════════════════════════════
+
+  const queueProposal = useCallback((proposal) => {
+    const item = { id: `p_${Date.now()}`, ts: Date.now(), status: 'pending', ...proposal }
+    persistProposals([item, ...proposals].slice(0, 50))
+    setBuybackMsg({ text: `Proposal queued: ${item.title}` })
+  }, [proposals])
+
+  const resolveProposal = useCallback((id, approved) => {
+    persistProposals(
+      proposals.map((p) => (p.id === id ? { ...p, status: approved ? 'approved' : 'rejected', resolvedAt: Date.now() } : p)),
+    )
+  }, [proposals])
+
+  // Gated action runner: 'observe' never acts, 'suggest' queues,
+  // 'approve'/'auto' execute immediately.
+  const gatedRun = useCallback(async (agentId, label, fn) => {
+    const level = autonomyOf(agentId)
+    if (level === 'observe') {
+      setBuybackMsg({ text: `[OBSERVE] ${label} — analyzed, no action taken.` })
+      return
+    }
+    if (level === 'suggest') {
+      queueProposal({ agentId, title: label, kind: 'action' })
+      return
+    }
+    if (!wallet) {
+      setBuybackMsg({ text: 'Connect wallet first (Wallet tab).', err: true })
+      return
+    }
+    setActionLoading(true)
+    setBuybackMsg({ text: `${label}…` })
+    try {
+      const sig = await fn()
+      setBuybackMsg({ text: `${label} ok — ${sig}` })
+    } catch (e) {
+      setBuybackMsg({ text: `${label} failed: ${e.message}`, err: true })
+    } finally {
+      setActionLoading(false)
+    }
+  }, [wallet, agentAutonomy, proposals, queueProposal])
+
+  // ═══════════════════════════════════════════════════════════════
+  // BUYBACK & BURN (real Token-2022 txs, wallet-signed)
+  // ═══════════════════════════════════════════════════════════════
+
+  const runBuybackAction = useCallback(async (label, fn) => {
     if (!wallet) return setBuybackMsg({ text: 'Connect wallet first', err: true })
     setActionLoading(true)
     setBuybackMsg({ text: `${label}…` })
     try {
       const sig = await fn()
       setBuybackMsg({ text: `${label} ok — ${sig}` })
-      setTimeout(refreshProtocol, 1500)
     } catch (e) {
       setBuybackMsg({ text: `${label} failed: ${e.message}`, err: true })
     } finally {
       setActionLoading(false)
     }
-  }, [wallet, refreshProtocol])
+  }, [wallet])
 
-  // ── Config updaters ──
-  const updateConfig = useCallback((patch) => {
-    setBuybackConfig(prev => ({ ...prev, ...patch }))
-  }, [])
-
-  const updateBuyback = useCallback((patch) => {
-    setBuybackConfig(prev => ({ ...prev, buyback: { ...prev.buyback, ...patch } }))
-  }, [])
-
-  const updateBurn = useCallback((patch) => {
-    setBuybackConfig(prev => ({ ...prev, burn: { ...prev.burn, ...patch } }))
-  }, [])
-
-  // ── Token creation launchpad ──
-  const handleTokenCreation = useCallback(async (type) => {
-    if (!wallet) {
-      setLaunchpadMsg({ text: 'Connect wallet first', err: true })
+  const loadMintMeta = useCallback(async () => {
+    if (!buybackMint || !protocol.isValidMint(buybackMint)) {
+      setMintMeta(null)
       return
     }
-    if (!launchpadName.trim() || !launchpadTicker.trim()) {
-      setLaunchpadMsg({ text: 'Name and ticker are required', err: true })
-      return
-    }
-    setLaunchpadLoading(true)
-    setLaunchpadMsg({ text: `${type}…` })
     try {
-      const conn = new Connection(buybackConfig.rpcUrl, 'confirmed')
-      const mintKeypair = anchor.web3.Keypair.generate()
-      const payer = wallet
-      const tx = new anchor.web3.Transaction()
-      // Create account for mint
-      const lamports = await conn.getMinimumBalanceForRentExemptMint()
-      tx.add(anchor.web3.SystemProgram.createAccount({
-        fromPubkey: payer,
-        newAccountPubkey: mintKeypair.publicKey,
-        lamports,
-        space: 82,
-        programId: TOKEN_2022,
-      }))
-      tx.add(anchor.initializeMint({
-        programId: TOKEN_2022,
-        mint: mintKeypair.publicKey,
-        decimals: launchpadDecimals,
-        mintAuthority: payer,
-        freezeAuthority: payer,
-      }))
-      const sig = await anchor.sendAndConfirmTransaction(conn, tx, [payer, mintKeypair])
-      setLaunchpadMsg({ text: `${type} ok — ${sig}` })
+      setMintMeta(await protocol.readMint(connection, buybackMint))
     } catch (e) {
-      setLaunchpadMsg({ text: `${type} failed: ${e.message}`, err: true })
+      setMintMeta({ error: e.message })
+    }
+  }, [buybackMint, connection])
+
+  useEffect(() => { loadMintMeta() }, [loadMintMeta])
+
+  // ═══════════════════════════════════════════════════════════════
+  // LAUNCHPAD (real create-mint / mint / burn / transfer txs)
+  // ═══════════════════════════════════════════════════════════════
+
+  const runLaunchpad = useCallback(async (action) => {
+    if (!wallet) return setLaunchpadMsg({ text: 'Connect wallet first', err: true })
+    setLaunchpadLoading(true)
+    setLaunchpadMsg({ text: `${action}… (approve in your wallet)` })
+    try {
+      let result
+      if (action === 'create') {
+        if (!launchpadName.trim() || !launchpadTicker.trim()) {
+          throw new Error('Name and ticker are required')
+        }
+        result = await protocol.createMint(connection, walletProvider, {
+          decimals: launchpadDecimals,
+        })
+        setLaunchedMint(result.mint)
+        setLaunchpadMsg({ text: `Mint created: ${result.mint}\nsig: ${result.signature}\nFund it with SOL for rent; then Mint Tokens to supply holders.` })
+      } else if (action === 'mint') {
+        const mint = launchedMint || buybackMint
+        if (!protocol.isValidMint(mint)) throw new Error('No valid mint — create one or enter a mint in Buyback config')
+        result = await protocol.mintSupply(connection, walletProvider, mint, launchpadSupply, launchpadDecimals)
+        setLaunchpadMsg({ text: `Minted ${launchpadSupply} tokens to your ATA (${result.ata})\nsig: ${result.signature}` })
+      } else if (action === 'burn') {
+        const mint = launchedMint || buybackMint
+        if (!protocol.isValidMint(mint)) throw new Error('No valid mint — create one or enter a mint in Buyback config')
+        result = await protocol.burnTokens(connection, walletProvider, mint, launchpadSupply, launchpadDecimals)
+        setLaunchpadMsg({ text: `Burned ${launchpadSupply} tokens from ${result.ata}\nsig: ${result.signature}` })
+      } else if (action === 'freeze') {
+        throw new Error('Freeze authority revoke must be done from the mint authority wallet directly — not exposed here for safety.')
+      } else {
+        throw new Error(`Unknown action: ${action}`)
+      }
+    } catch (e) {
+      setLaunchpadMsg({ text: `${action} failed: ${e.message}`, err: true })
     } finally {
       setLaunchpadLoading(false)
     }
-  }, [wallet, launchpadName, launchpadTicker, launchpadSupply, launchpadDecimals, buybackConfig.rpcUrl])
+  }, [wallet, walletProvider, connection, launchpadDecimals, launchpadName, launchpadTicker, launchpadSupply, launchedMint, buybackMint])
 
-  // ── Tabs ──
+  // ═══════════════════════════════════════════════════════════════
+  // CHART / ANALYTICS MEMO
+  // ═══════════════════════════════════════════════════════════════
+
+  const chartOverlays = useMemo(() => {
+    if (!candles) return []
+    const closes = candles.map((c) => c.c)
+    const out = []
+    if (showSMA && closes.length >= 20) out.push({ name: 'SMA 20', data: ta.sma(closes, 20) })
+    if (showEMA && closes.length >= 21) out.push({ name: 'EMA 21', data: ta.ema(closes, 21) })
+    if (showBB && closes.length >= 20) {
+      const bb = ta.bollinger(closes, 20, 2)
+      out.push({ name: 'BB Upper', data: bb.upper })
+      out.push({ name: 'BB Lower', data: bb.lower })
+    }
+    return out
+  }, [candles, showSMA, showEMA, showBB])
+
+  const rsiSeries = useMemo(() => (candles ? ta.rsi(candles.map((c) => c.c), 14) : []), [candles])
+  const macdSeries = useMemo(() => (candles ? ta.macd(candles.map((c) => c.c)) : { hist: [] }), [candles])
+
+  const kelly = useMemo(
+    () => ta.kellyFraction(calcWinRate / 100, calcAvgWin, calcAvgLoss),
+    [calcWinRate, calcAvgWin, calcAvgLoss],
+  )
+
+  const marketTokens = useMemo(() => {
+    const map = { trending: trending?.pools, new: newPools?.pools, top: topPools?.pools, gainers: gainers?.pools, search: searchResults?.results }
+    return map[marketMode] || []
+  }, [marketMode, trending, newPools, topPools, gainers, searchResults])
+
+  // ═══════════════════════════════════════════════════════════════
+  // TABS
+  // ═══════════════════════════════════════════════════════════════
+
   const tabs = [
     ['overview', 'Overview'],
-    ['agents', 'Trading Agents'],
+    ['charts', 'Charts'],
+    ['market', 'Market'],
+    ['signals', 'Signals'],
+    ['analytics', 'Analytics'],
+    ['agents', 'Agents (HITL)'],
     ['strategies', 'Strategies'],
     ['live', 'Live Trading'],
     ['buyback', 'Buyback & Burn'],
     ['launchpad', 'Launchpad'],
     ['wallet', 'Wallet'],
+    ['swap', 'Swap'],
+    ['watchlist', 'Watchlist'],
+    ['trade', 'Trade'],
     ['feed', 'Feed'],
     ['paperconfig', 'Paper Config'],
     ['settings', 'Settings'],
@@ -405,8 +885,13 @@ export default function App() {
       <header className="header">
         <img src="./logo-512.png" alt="ACHILLES" className="header-logo" />
         <h1>ACHILLES</h1>
-        <span className="sub">Trading + Wallet + Buyback Command Center</span>
+        <span className="sub">Standalone · No PC Required</span>
         <div className="spacer" />
+        {wallet && (
+          <span style={{ fontSize: 11, color: 'var(--gold)', marginRight: 12 }}>
+            {truncateAddress(wallet, 6, 6)} · {balance != null ? `${balance.toFixed(4)} SOL` : '—'}
+          </span>
+        )}
         <span className={`dot ${connected ? 'dot-ok' : 'dot-bad'}`} />
         <span style={{ fontSize: 11, color: 'var(--muted)', letterSpacing: 1 }}>
           {connected ? 'BRIDGE CONNECTED' : 'BRIDGE OFFLINE'}
@@ -416,11 +901,7 @@ export default function App() {
       {/* ── Navigation ── */}
       <nav className="nav">
         {tabs.map(([id, label]) => (
-          <button
-            key={id}
-            className={`nav-btn ${tab === id ? 'active' : ''}`}
-            onClick={() => setTab(id)}
-          >
+          <button key={id} className={`nav-btn ${tab === id ? 'active' : ''}`} onClick={() => setTab(id)}>
             {label}
           </button>
         ))}
@@ -438,54 +919,340 @@ export default function App() {
                 <Stat label="Status" value={live?.enabled ? 'ENABLED' : 'DISABLED'} hint={live?.paperMode ? 'Paper mode' : 'LIVE wallet'} />
                 <Stat label="Balance" value={formatSol(live?.realBalanceSol || live?.bankrollSol)} hint="SOL" />
                 <Stat label="Positions" value={live?.positions?.length || 0} hint="open" />
-                <Stat label="Trades Today" value={live?.tradesToday || 0} hint={`${(live?.tradesPerHour || 0)}/hr`} />
+                <Stat label="Trades Today" value={live?.tradesToday || 0} hint={`${live?.tradesPerHour || 0}/hr`} />
                 <Stat label="Phase" value={live?.goalPhase || '—'} hint="goal planner" />
                 <Stat label="Uptime" value={live?.uptimeSec ? `${Math.round(live.uptimeSec / 60)}m` : '—'} hint="session" />
+                <Stat label="Chain" value={chainStatus?.ok ? 'LIVE' : 'OFFLINE'} hint={chainStatus?.ok ? `slot ${chainStatus.slot}` : 'rpc down'} />
               </div>
             </section>
 
-            {paper && (
+            {brain && (
               <section className="card">
-                <SectionTitle icon="📄" title="Paper Lab" />
+                <SectionTitle icon="🧠" title="Shared Brain (shared with APEX-SOL)" />
                 <div className="grid">
-                  <Stat label="Bankroll" value={formatSol(paper.bankrollSol)} hint={`start: ${formatSol(paper.bankrollStart)}`} />
-                  <Stat label="PnL" value={formatPct(paper.pnlSol ? (paper.pnlSol / paper.bankrollStart) * 100 : 0)} hint={`${paper.trades?.length || 0} trades`} />
-                  <Stat label="Open" value={paper.openPositions || 0} hint={`risk: ${formatSol(paper.openRiskSol)}`} />
-                  <Stat label="Tracked" value={paper.trackedTokens || 0} hint="tokens" />
-                  <Stat label="Feed" value={paper.feedConnected ? 'LIVE' : 'OFFLINE'} hint="data" />
+                  <Stat label="Regime" value={brain.regime?.regime || '—'} hint={`${brain.regime?.historySize || 0} samples`} />
+                  <Stat label="Learning" value={`${brain.learning?.lessons || 0} lessons`} hint={`${((brain.learning?.winRate || 0) * 100).toFixed(1)}% win`} />
+                  <Stat label="Decided" value={brain.learning?.sampleDecided || 0} hint={`${brain.learning?.highConfidence || 0} high-conf`} />
+                  <Stat label="BDUX Wallet" value={brain.wallet?.address ? `${brain.wallet.address.slice(0, 4)}…${brain.wallet.address.slice(-4)}` : '—'} hint={brain.wallet?.sol != null ? `${formatSol(brain.wallet.sol)} SOL` : 'address only'} />
+                  <Stat label="Live Key" value={brain.wallet?.liveKey ? 'YES' : 'NO'} hint="stays in apex-sol" />
+                  <Stat label="Data Dir" value="apex-sol/data" hint="shared source" />
                 </div>
               </section>
             )}
 
+            {signals?.signals?.length > 0 && (
+              <section className="card">
+                <SectionTitle icon="📡" title={`Top Signals (regime: ${signals.regime})`} />
+                <TokenTable
+                  tokens={signals.signals.map((s) => ({
+                    pool: s.pool, symbol: s.symbol, tokenAddress: s.tokenAddress, priceUsd: s.priceUsd,
+                    chg5m: s.chg5m, chg1h: s.chg1h, volUsd24: s.volUsd24, liqUsd: s.liqUsd,
+                  }))}
+                  onSelect={(t) => { setSelectedPool(t.pool); setSelectedSymbol(t.symbol); setTab('charts') }}
+                  selectedPool={selectedPool}
+                  emptyText="No signals"
+                />
+              </section>
+            )}
+
             <section className="card">
-              <SectionTitle icon="🔄" title="Buyback Protocol" />
+              <SectionTitle icon="🛡" title="Human-in-the-Loop" />
               <div className="grid">
-                <Stat label="Program" value={truncateAddress(buybackConfig.programId, 8, 0)} hint="Token-2022" />
-                <Stat label="Status" value={protocolState ? 'DEPLOYED' : 'NOT FOUND'} hint={protocolState ? truncateAddress(protocolState.pubkey, 12, 0) : 'check RPC'} />
-                <Stat label="RPC" value={buybackConfig.rpcUrl.includes('mainnet') ? 'MAINNET' : 'CUSTOM'} hint={buybackConfig.rpcUrl} />
+                <Stat label="Autonomy" value={Object.values(agentAutonomy).some((l) => l === 'auto') ? 'MIXED' : 'GATED'} hint="default: suggest" />
+                <Stat label="Pending" value={proposals.filter((p) => p.status === 'pending').length} hint="awaiting approval" />
+                <Stat label="Approved" value={proposals.filter((p) => p.status === 'approved').length} hint="session" />
+                <Stat label="Rejected" value={proposals.filter((p) => p.status === 'rejected').length} hint="session" />
               </div>
             </section>
           </>
         )}
 
-        {/* ═══════════════════════ TRADING AGENTS ═══════════════════════ */}
-        {tab === 'agents' && (
-          <section className="card">
-            <SectionTitle icon="🤖" title="Trading Agents" />
-            <div className="grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))' }}>
-              {TRADING_AGENTS.map((agent, i) => (
-                <div key={`agent-${agent.id}`} className="stat">
-                  <div className="label">{agent.name}</div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>{agent.desc}</div>
-                  <div style={{ marginTop: 8 }}>
-                    <span className={`pill ${agent.status === 'active' ? 'p-enter' : 'p-exit'}`}>
-                      {agent.status.toUpperCase()}
-                    </span>
-                  </div>
+        {/* ═══════════════════════ CHARTS ═══════════════════════ */}
+        {tab === 'charts' && (
+          <>
+            <section className="card">
+              <SectionTitle icon="📈" title={`${selectedSymbol || 'Select a token'} · ${timeframe}`} />
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12, alignItems: 'center' }}>
+                {TIMEFRAME_BUTTONS.map((tf) => (
+                  <button key={tf} className={`btn ${timeframe === tf ? 'btn-gold' : 'btn-obsidian'}`} style={{ fontSize: 11, padding: '4px 12px' }} onClick={() => setTimeframe(tf)}>
+                    {tf}
+                  </button>
+                ))}
+                <span style={{ flex: 1 }} />
+                <label style={{ fontSize: 10, color: 'var(--muted)' }}>
+                  <input type="checkbox" checked={showSMA} onChange={(e) => setShowSMA(e.target.checked)} /> SMA20
+                </label>
+                <label style={{ fontSize: 10, color: 'var(--muted)' }}>
+                  <input type="checkbox" checked={showEMA} onChange={(e) => setShowEMA(e.target.checked)} /> EMA21
+                </label>
+                <label style={{ fontSize: 10, color: 'var(--muted)' }}>
+                  <input type="checkbox" checked={showBB} onChange={(e) => setShowBB(e.target.checked)} /> BB
+                </label>
+              </div>
+              {!selectedPool ? (
+                <p style={{ fontSize: 12, color: 'var(--muted)' }}>Pick a token in the Market tab to load candles.</p>
+              ) : candlesLoading && !candles ? (
+                <Loading label="Loading candles…" />
+              ) : (
+                <CandlestickChart candles={candles} overlays={chartOverlays} height={360} />
+              )}
+            </section>
+
+            {candles && candles.length > 20 && (
+              <section className="card">
+                <SectionTitle icon="📊" title="Indicators" />
+                <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 4 }}>RSI (14) — overbought 70 / oversold 30</div>
+                <IndicatorPanel values={rsiSeries} label="RSI 14" min={0} max={100} guides={[30, 50, 70]} height={80} />
+                <div style={{ fontSize: 10, color: 'var(--muted)', margin: '8px 0 4px' }}>MACD histogram</div>
+                <IndicatorPanel values={macdSeries.hist} label="MACD hist" type="hist" guides={[0]} height={80} />
+              </section>
+            )}
+
+            {analysis?.ok && (
+              <section className="card">
+                <SectionTitle icon="🧮" title="TA Readout" />
+                <div className="grid">
+                  <Stat label="RSI" value={analysis.rsi} hint={analysis.rsiState} />
+                  <Stat label="Trend" value={analysis.trend?.toUpperCase()} hint="EMA9 vs EMA21" />
+                  <Stat label="ATR" value={analysis.atr} hint={`${analysis.atrPct}% of price`} />
+                  <Stat label="Volatility" value={`${analysis.volatilityPct}%`} hint="stdev of returns" />
+                  <Stat label="Max DD" value={`${analysis.maxDrawdownPct}%`} hint="window" />
+                  <Stat label="Window Change" value={`${analysis.changePct}%`} hint={`${analysis.bars} bars`} />
                 </div>
-              ))}
-            </div>
+              </section>
+            )}
+          </>
+        )}
+
+        {/* ═══════════════════════ MARKET ═══════════════════════ */}
+        {tab === 'market' && (
+          <>
+            <section className="card">
+              <SectionTitle icon="🌐" title="Market Discovery" />
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+                {[
+                  ['trending', 'Trending'], ['new', 'New Pools'], ['top', 'Top'],
+                  ['gainers', 'Gainers'], ['search', 'Search'],
+                ].map(([id, label]) => (
+                  <button key={id} className={`btn ${marketMode === id ? 'btn-gold' : 'btn-obsidian'}`} style={{ fontSize: 11, padding: '4px 12px' }} onClick={() => setMarketMode(id)}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {marketMode === 'search' && (
+                <input
+                  placeholder="Search token name, symbol, or address…"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  style={{ marginBottom: 12, width: '100%', maxWidth: 420 }}
+                />
+              )}
+              <TokenTable
+                tokens={marketTokens}
+                onSelect={(t) => { setSelectedPool(t.pool); setSelectedSymbol(t.symbol); setTab('charts') }}
+                selectedPool={selectedPool}
+                emptyText={marketMode === 'search' ? 'Type ≥2 chars to search' : 'No data — is the trading service (8788) up?'}
+              />
+            </section>
+          </>
+        )}
+
+        {/* ═══════════════════════ SIGNALS ═══════════════════════ */}
+        {tab === 'signals' && (
+          <section className="card">
+            <SectionTitle icon="📡" title={`Signal Ranking — regime: ${signals?.regime || '…'}`} />
+            <p style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 12 }}>
+              Fuses the shared-brain regime detector with TA (RSI, EMA cross, 1h momentum). Score 0–100. Click a row to open the chart.
+            </p>
+            {signals?.signals?.length ? (
+              <table>
+                <thead>
+                  <tr><th>Token</th><th>Price</th><th>1h</th><th>RSI</th><th>Trend</th><th>Liq</th><th>Score</th></tr>
+                </thead>
+                <tbody>
+                  {signals.signals.map((s) => (
+                    <tr key={s.pool} onClick={() => { setSelectedPool(s.pool); setSelectedSymbol(s.symbol); setTab('charts') }} style={{ cursor: 'pointer' }}>
+                      <td style={{ fontWeight: 600 }}>{s.symbol}</td>
+                      <td>{s.priceUsd >= 1 ? `$${s.priceUsd.toFixed(4)}` : `$${s.priceUsd?.toExponential(2)}`}</td>
+                      <td><PnlValue value={s.chg1h} /></td>
+                      <td>{s.rsi?.toFixed(1)}</td>
+                      <td style={{ color: s.trend === 'up' ? 'var(--green)' : 'var(--red)' }}>{s.trend?.toUpperCase()}</td>
+                      <td>{s.liqUsd >= 1e6 ? `$${(s.liqUsd / 1e6).toFixed(2)}M` : `$${(s.liqUsd / 1e3).toFixed(0)}k`}</td>
+                      <td>
+                        <span style={{
+                          fontWeight: 700,
+                          color: s.score >= 70 ? 'var(--green)' : s.score >= 50 ? 'var(--gold)' : 'var(--red)',
+                        }}>{s.score}</span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <Loading label="Scoring trending pools…" />
+            )}
           </section>
+        )}
+
+        {/* ═══════════════════════ ANALYTICS ═══════════════════════ */}
+        {tab === 'analytics' && (
+          <>
+            <section className="card">
+              <SectionTitle icon="🧮" title="Position Sizing (Kelly / Fixed-Fractional)" />
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12, marginBottom: 12 }}>
+                <div>
+                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>WIN RATE %</label>
+                  <input type="number" value={calcWinRate} min={1} max={99} onChange={(e) => setCalcWinRate(Number(e.target.value))} />
+                </div>
+                <div>
+                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>AVG WIN (×)</label>
+                  <input type="number" step="0.1" value={calcAvgWin} onChange={(e) => setCalcAvgWin(Number(e.target.value))} />
+                </div>
+                <div>
+                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>AVG LOSS (×)</label>
+                  <input type="number" step="0.1" value={calcAvgLoss} onChange={(e) => setCalcAvgLoss(Number(e.target.value))} />
+                </div>
+                <div>
+                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>BANKROLL (SOL)</label>
+                  <input type="number" step="0.1" value={calcBankroll} onChange={(e) => setCalcBankroll(Number(e.target.value))} />
+                </div>
+              </div>
+              <div className="grid">
+                <Stat label="Kelly fraction" value={`${(kelly * 100).toFixed(1)}%`} hint="full Kelly" />
+                <Stat label="Half Kelly" value={`${(kelly * 50).toFixed(1)}%`} hint="conservative" />
+                <Stat label="Suggested size" value={`${(calcBankroll * kelly * 0.5).toFixed(4)} SOL`} hint="half-Kelly" />
+                <Stat label="EV per trade" value={`${ta.expectedValue(calcWinRate / 100, calcAvgWin * calcBankroll, calcAvgLoss * calcBankroll).toFixed(4)} SOL`} hint="expected value" />
+              </div>
+            </section>
+
+            <section className="card">
+              <SectionTitle icon="📐" title="Math Toolkit Reference" />
+              <p style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.7 }}>
+                Available live on the selected chart: SMA · EMA · RSI · MACD · Bollinger Bands ·
+                ATR · VWAP · pivot points (R1–R3/S1–S3) · z-score · linear-regression forecast ·
+                Pearson correlation · max drawdown · volatility · Sharpe-style ratio ·
+                Kelly position sizing · expected value.
+                <br /><br />
+                Pivot levels (last bar): {
+                  candles && candles.length > 2
+                    ? (() => {
+                        const p = ta.pivotPoints(candles)
+                        return p ? `P ${p.pivot?.toFixed(6)} · R1 ${p.r1?.toFixed(6)} · S1 ${p.s1?.toFixed(6)}` : '—'
+                      })()
+                    : 'load a chart'
+                }
+              </p>
+            </section>
+
+            {candles && candles.length > 20 && (
+              <section className="card">
+                <SectionTitle icon="🔮" title="Forecast & Momentum (selected token)" />
+                <div className="grid">
+                  <Stat
+                    label="LinReg forecast"
+                    value={ta.linregForecast(candles.map((c) => c.c), 3).toFixed(7)}
+                    hint="3 bars ahead"
+                  />
+                  <Stat
+                    label="Vol z-score"
+                    value={ta.zScore(candles.slice(-20).map((c) => c.v)).toFixed(2)}
+                    hint="volume vs window"
+                  />
+                  <Stat
+                    label="Sharpe-style"
+                    value={ta.sharpe(ta.returns(candles.map((c) => c.c))).toFixed(2)}
+                    hint="mean/σ scaled"
+                  />
+                  <Stat
+                    label="Volatility"
+                    value={`${(ta.volatility(ta.returns(candles.map((c) => c.c))) * 100).toFixed(2)}%`}
+                    hint="bar stdev"
+                  />
+                </div>
+                <div style={{ marginTop: 12 }}>
+                  <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 4 }}>VWAP (session)</div>
+                  <LineChart
+                    values={ta.vwap(candles)}
+                    labels={[new Date(candles[0].t).toLocaleTimeString(), new Date(candles[candles.length - 1].t).toLocaleTimeString()]}
+                    height={140}
+                    color="#4dd0e1"
+                  />
+                </div>
+              </section>
+            )}
+          </>
+        )}
+
+        {/* ═══════════════════════ AGENTS (HITL) ═══════════════════════ */}
+        {tab === 'agents' && (
+          <>
+            <section className="card">
+              <SectionTitle icon="🤖" title="Trading Agents — Autonomy Gates" />
+              <p style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 12 }}>
+                Human-in-the-loop ladder: OBSERVE (analyze only) → SUGGEST (queue for your approval)
+                → APPROVE (stage the tx, you tap execute) → AUTO (execute within hard limits).
+              </p>
+              <div className="grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))' }}>
+                {TRADING_AGENTS.map((agent) => {
+                  const level = autonomyOf(agent.id)
+                  return (
+                    <div key={agent.id} className="stat">
+                      <div className="label">{agent.name}</div>
+                      <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>{agent.desc}</div>
+                      <div style={{ marginTop: 8 }}>
+                        <span className={`pill ${agent.status === 'active' ? 'p-enter' : 'p-exit'}`}>{agent.status.toUpperCase()}</span>
+                      </div>
+                      <div style={{ marginTop: 10, display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                        {Object.entries(AUTONOMY_LEVELS).map(([k, v]) => (
+                          <button
+                            key={k}
+                            onClick={() => setAutonomy(agent.id, k)}
+                            style={{
+                              fontSize: 9, padding: '3px 8px', cursor: 'pointer',
+                              background: level === k ? v.color : 'transparent',
+                              color: level === k ? '#05060f' : v.color,
+                              border: `1px solid ${v.color}`,
+                              fontWeight: level === k ? 700 : 400,
+                            }}
+                          >
+                            {v.label}
+                          </button>
+                        ))}
+                      </div>
+                      <div style={{ fontSize: 10, color: 'var(--muted)', marginTop: 6 }}>
+                        {AUTONOMY_LEVELS[level].desc}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </section>
+
+            <section className="card">
+              <SectionTitle icon="✅" title={`Proposal Queue (${proposals.filter((p) => p.status === 'pending').length} pending)`} />
+              {proposals.length === 0 ? (
+                <p style={{ fontSize: 12, color: 'var(--muted)' }}>No proposals yet. Set an agent to SUGGEST and its actions queue here for approval.</p>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {proposals.slice(0, 20).map((p) => (
+                    <div key={p.id} style={{ display: 'flex', gap: 10, alignItems: 'center', padding: 10, border: '1px solid var(--line)', borderRadius: 6 }}>
+                      <span style={{ fontSize: 11, color: 'var(--muted)', width: 70 }}>{formatTime(p.ts)}</span>
+                      <span style={{ fontSize: 12, flex: 1 }}>{p.title}</span>
+                      <span className={`pill ${p.status === 'pending' ? 'p-hold' : p.status === 'approved' ? 'p-enter' : 'p-exit'}`}>
+                        {p.status.toUpperCase()}
+                      </span>
+                      {p.status === 'pending' && (
+                        <>
+                          <button className="btn btn-gold" style={{ fontSize: 10, padding: '3px 10px' }} onClick={() => resolveProposal(p.id, true)}>Approve</button>
+                          <button className="btn btn-red" style={{ fontSize: 10, padding: '3px 10px' }} onClick={() => resolveProposal(p.id, false)}>Reject</button>
+                        </>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </>
         )}
 
         {/* ═══════════════════════ STRATEGIES ═══════════════════════ */}
@@ -493,22 +1260,16 @@ export default function App() {
           <section className="card">
             <SectionTitle icon="📊" title="Trading Strategies" />
             <div className="grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))' }}>
-              {TRADING_STRATEGIES.map((s, i) => (
-                <div key={`strat-${s.id}`} className="stat">
+              {tradingStrategies.map((s, i) => (
+                <div key={s.id} className="stat">
                   <div className="label">{s.name}</div>
                   <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>{s.desc}</div>
                   <div style={{ marginTop: 8, display: 'flex', gap: 8, alignItems: 'center' }}>
-                    <span className={`pill ${s.status === 'active' ? 'p-enter' : 'p-hold'}`}>
-                      {s.status.toUpperCase()}
-                    </span>
+                    <span className={`pill ${s.status === 'active' ? 'p-enter' : 'p-hold'}`}>{s.status.toUpperCase()}</span>
                     <button
                       className="btn btn-obsidian"
                       style={{ fontSize: 10, padding: '4px 10px' }}
-                      onClick={() => {
-                        setTradingStrategies(prev => prev.map((s, idx) =>
-                          idx === i ? { ...s, status: s.status === 'active' ? 'inactive' : 'active' } : s
-                        ))
-                      }}
+                      onClick={() => setTradingStrategies((prev) => prev.map((x, idx) => (idx === i ? { ...x, status: x.status === 'active' ? 'inactive' : 'active' } : x)))}
                     >
                       {s.status === 'active' ? 'Disable' : 'Enable'}
                     </button>
@@ -519,7 +1280,7 @@ export default function App() {
           </section>
         )}
 
-        {/* ═══════════════════════ LIVE TRADING ═══════════════════════ */}
+        {/* ═══════════════════════ LIVE ═══════════════════════ */}
         {tab === 'live' && (
           <>
             <section className="card">
@@ -540,8 +1301,8 @@ export default function App() {
                 <table>
                   <thead><tr><th>Symbol</th><th>Size</th><th>Entry</th><th>Last</th><th>PnL</th><th>Peak</th></tr></thead>
                   <tbody>
-                    {live.positions.map((p, i) => (
-                      <tr key={`${p.symbol}`}>
+                    {live.positions.map((p) => (
+                      <tr key={p.symbol}>
                         <td>{p.symbol}</td>
                         <td>{formatSol(p.sizeSol)}</td>
                         <td>${p.entryPriceUsd?.toFixed(6)}</td>
@@ -571,10 +1332,10 @@ export default function App() {
               <section className="card">
                 <SectionTitle icon="📡" title="Live Feed" />
                 <div className="evlog">
-                  {events.events?.slice(0, 20).map((e, i) => (
-                    <div key={`${e.ts}`} className={`ev ${e.level || ''}`}>
-                      <span style={{ color: 'var(--muted)' }}>{formatTime(e.ts)}</span>
-                      {' '}{e.msg || e.symbol || JSON.stringify(e).slice(0, 80)}
+                  {events.events?.slice(0, 20).map((e) => (
+                    <div key={e.ts} className={`ev ${e.level || ''}`}>
+                      <span style={{ color: 'var(--muted)' }}>{formatTime(e.ts)}</span>{' '}
+                      {e.msg || e.symbol || JSON.stringify(e).slice(0, 80)}
                     </div>
                   ))}
                 </div>
@@ -587,14 +1348,35 @@ export default function App() {
         {tab === 'buyback' && (
           <>
             <section className="card">
-              <SectionTitle icon="🔄" title="Buyback & Burn Protocol" />
+              <SectionTitle icon="🔄" title="Buyback & Burn Protocol (Token-2022)" />
               <div className="grid">
-                <Stat label="Program ID" value={truncateAddress(buybackConfig.programId, 12, 0)} hint="Token-2022" />
-                <Stat label="Status" value={protocolState ? 'DEPLOYED' : 'CHECK RPC'} hint={protocolState ? truncateAddress(protocolState.pubkey, 16, 0) : 'not found'} />
-                <Stat label="RPC" value={buybackConfig.rpcUrl.includes('mainnet') ? 'MAINNET' : 'CUSTOM'} hint={buybackConfig.rpcUrl} />
-                <Stat label="Wallet" value={wallet ? truncateAddress(wallet, 8, 0) : 'NOT CONNECTED'} hint={walletType || 'click Wallet tab'} />
-                <Stat label="SOL Balance" value={balance != null ? `${balance.toFixed(4)}` : '—'} hint="native" />
+                <Stat label="Wallet" value={wallet ? truncateAddress(wallet, 10, 8) : 'NOT CONNECTED'} hint={walletType || 'Wallet tab'} />
+                <Stat label="SOL Balance" value={balance != null ? balance.toFixed(4) : '—'} hint="native" />
+                <Stat label="Chain" value={chainStatus?.ok ? 'LIVE' : 'OFFLINE'} hint={chainStatus?.ok ? `slot ${chainStatus.slot} · v${chainStatus.version}` : 'rpc down'} />
+                <Stat label="Mint" value={mintMeta?.address ? truncateAddress(mintMeta.address, 8, 6) : '—'} hint={mintMeta?.error ? 'invalid mint' : mintMeta ? `${mintMeta.uiSupply?.toFixed(0)} supply` : 'enter mint'} />
               </div>
+            </section>
+
+            <section className="card">
+              <SectionTitle icon="🎯" title="Token Mint" />
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12, marginBottom: 12 }}>
+                <div>
+                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>MINT ADDRESS</label>
+                  <input value={buybackMint} onChange={(e) => setBuybackMint(e.target.value.trim())} placeholder="Token-2022 mint address" />
+                </div>
+                <div>
+                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>AMOUNT (UI)</label>
+                  <input type="number" value={buybackAmount} onChange={(e) => setBuybackAmount(e.target.value)} />
+                </div>
+              </div>
+              {mintMeta && !mintMeta.error && (
+                <div className="grid" style={{ marginBottom: 12 }}>
+                  <Stat label="Decimals" value={mintMeta.decimals} />
+                  <Stat label="Supply" value={mintMeta.uiSupply?.toFixed(2)} hint="UI units" />
+                  <Stat label="Mint Authority" value={mintMeta.mintAuthority ? truncateAddress(mintMeta.mintAuthority, 8, 6) : 'REVOKED'} />
+                  <Stat label="Freeze Authority" value={mintMeta.freezeAuthority ? truncateAddress(mintMeta.freezeAuthority, 8, 6) : 'REVOKED'} />
+                </div>
+              )}
             </section>
 
             <section className="card">
@@ -606,57 +1388,38 @@ export default function App() {
                   <span className="tlab">{buybackAuto ? 'AUTO MODE' : 'MANUAL MODE'}</span>
                 </label>
                 {buybackAuto && (
-                  <span style={{ fontSize: 11, color: 'var(--green)' }}>Protocol will execute buyback & burn automatically</span>
+                  <span style={{ fontSize: 11, color: 'var(--green)' }}>
+                    Protocol executes via wallet prompt on each trigger (human-in-the-loop stays ON — every tx still requires wallet approval)
+                  </span>
                 )}
               </div>
             </section>
 
             <section className="card">
-              <SectionTitle icon="🎯" title="Protocol Actions" />
+              <SectionTitle icon="🎯" title="Protocol Actions (wallet-signed, real transactions)" />
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 12 }}>
-                <button className="btn btn-gold" disabled={!wallet || actionLoading} onClick={() => runBuyback('burn_and_earn', async () => 'simulated-tx')}>
-                  {actionLoading ? '…' : 'Burn & Earn'}
+                <button
+                  className="btn btn-gold"
+                  disabled={!wallet || !mintMeta || actionLoading}
+                  onClick={() => runBuybackAction('burn', () => protocol.burnTokens(connection, walletProvider, buybackMint, buybackAmount, mintMeta?.decimals || 9))}
+                >
+                  {actionLoading ? '…' : 'Burn Tokens'}
                 </button>
-                <button className="btn btn-obsidian" disabled={!wallet || actionLoading} onClick={() => runBuyback('stake', async () => 'simulated-stake')}>
-                  {actionLoading ? '…' : 'Stake Tokens'}
-                </button>
-                <button className="btn btn-red" disabled={!wallet || actionLoading} onClick={() => runBuyback('execute_buyback', async () => 'simulated-buyback')}>
-                  {actionLoading ? '…' : 'Execute Buyback'}
+                <button
+                  className="btn btn-obsidian"
+                  disabled={!wallet || !mintMeta || actionLoading}
+                  onClick={() => {
+                    const to = window.prompt('Recipient address for token transfer:')
+                    if (!to || !protocol.isValidMint(to)) return setBuybackMsg({ text: 'Invalid recipient', err: true })
+                    runBuybackAction('transfer', () => protocol.transferTokens(connection, walletProvider, buybackMint, to, buybackAmount, mintMeta?.decimals || 9))
+                  }}
+                >
+                  {actionLoading ? '…' : 'Transfer Tokens'}
                 </button>
               </div>
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                <button className="btn btn-obsidian" onClick={refreshProtocol}>Refresh Protocol</button>
                 <button className="btn btn-obsidian" onClick={refreshWallet}>Refresh Balance</button>
-              </div>
-            </section>
-
-            <section className="card">
-              <SectionTitle icon="🔧" title="Configuration" />
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}>
-                <div>
-                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>RPC URL</label>
-                  <input value={buybackConfig.rpcUrl} onChange={(e) => updateConfig({ rpcUrl: e.target.value })} />
-                </div>
-                <div>
-                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>PROGRAM ID</label>
-                  <input value={buybackConfig.programId} onChange={(e) => updateConfig({ programId: e.target.value })} />
-                </div>
-                <div>
-                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>BURN AMOUNT</label>
-                  <input type="number" value={buybackConfig.burn.amount} onChange={(e) => updateBurn({ amount: Number(e.target.value) })} />
-                </div>
-                <div>
-                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>BUYBACK AMOUNT</label>
-                  <input type="number" value={buybackConfig.buyback.amount} onChange={(e) => updateBuyback({ amount: Number(e.target.value) })} />
-                </div>
-                <div>
-                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>THRESHOLD (SOL)</label>
-                  <input type="number" step="0.1" value={buybackConfig.buyback.thresholdSol} onChange={(e) => updateBuyback({ thresholdSol: Number(e.target.value) })} />
-                </div>
-                <div>
-                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>SLIPPAGE (BPS)</label>
-                  <input type="number" value={buybackConfig.buyback.slippageBps} onChange={(e) => updateBuyback({ slippageBps: Number(e.target.value) })} />
-                </div>
+                <button className="btn btn-obsidian" onClick={loadMintMeta}>Refresh Mint</button>
               </div>
             </section>
 
@@ -669,48 +1432,51 @@ export default function App() {
           </>
         )}
 
-        {/* ═══════════════════════ TOKEN LAUNCHPAD ═══════════════════════ */}
+        {/* ═══════════════════════ LAUNCHPAD ═══════════════════════ */}
         {tab === 'launchpad' && (
           <section className="card">
             <SectionTitle icon="🚀" title="Token Creation Launchpad" />
             <p style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 16 }}>
-              Create, deploy, and manage SOLANA tokens using the buyback & burn protocol.
-              Requires connected wallet with sufficient SOL for rent-exempt storage.
+              Create a Token-2022 mint on Solana mainnet. Every action is signed by your connected
+              wallet — the app never holds keys. Rent (~0.0014 SOL) is paid by the wallet.
             </p>
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12, marginBottom: 16 }}>
               <div>
                 <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>TOKEN NAME</label>
-                <input id="launchpad-name" value={launchpadName} onChange={(e) => setLaunchpadName(e.target.value)} placeholder="e.g. MyToken" />
+                <input value={launchpadName} onChange={(e) => setLaunchpadName(e.target.value)} placeholder="e.g. MyToken" />
               </div>
               <div>
                 <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>TICKER</label>
-                <input id="launchpad-ticker" value={launchpadTicker} onChange={(e) => setLaunchpadTicker(e.target.value)} placeholder="e.g. MTK" maxLength={6} />
+                <input value={launchpadTicker} onChange={(e) => setLaunchpadTicker(e.target.value)} placeholder="e.g. MTK" maxLength={6} />
               </div>
               <div>
-                <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>SUPPLY</label>
-                <input id="launchpad-supply" type="number" value={launchpadSupply} onChange={(e) => setLaunchpadSupply(e.target.value)} />
+                <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>SUPPLY (UI)</label>
+                <input type="number" value={launchpadSupply} onChange={(e) => setLaunchpadSupply(e.target.value)} />
               </div>
               <div>
                 <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>DECIMALS</label>
-                <input id="launchpad-decimals" type="number" value={launchpadDecimals} onChange={(e) => setLaunchpadDecimals(Number(e.target.value))} min={0} max={9} />
+                <input type="number" value={launchpadDecimals} onChange={(e) => setLaunchpadDecimals(Math.min(9, Math.max(0, Number(e.target.value))))} min={0} max={9} />
               </div>
             </div>
 
             <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 12 }}>
-              <button className="btn btn-gold" disabled={!wallet || launchpadLoading} onClick={() => handleTokenCreation('create')}>
-                {launchpadLoading ? '…' : 'Create Token'}
+              <button className="btn btn-gold" disabled={!wallet || launchpadLoading} onClick={() => runLaunchpad('create')}>
+                {launchpadLoading ? '…' : 'Create Mint'}
               </button>
-              <button className="btn btn-obsidian" disabled={!wallet || launchpadLoading} onClick={() => handleTokenCreation('mint')}>
-                {launchpadLoading ? '…' : 'Mint Tokens'}
+              <button className="btn btn-obsidian" disabled={!wallet || launchpadLoading || !launchedMint} onClick={() => runLaunchpad('mint')}>
+                {launchpadLoading ? '…' : 'Mint Supply'}
               </button>
-              <button className="btn btn-obsidian" disabled={!wallet || launchpadLoading} onClick={() => handleTokenCreation('burn')}>
-                {launchpadLoading ? '…' : 'Burn Tokens'}
-              </button>
-              <button className="btn btn-red" disabled={!wallet || launchpadLoading} onClick={() => handleTokenCreation('freeze')}>
-                {launchpadLoading ? '…' : 'Freeze Account'}
+              <button className="btn btn-obsidian" disabled={!wallet || launchpadLoading || !launchedMint} onClick={() => runLaunchpad('burn')}>
+                {launchpadLoading ? '…' : 'Burn'}
               </button>
             </div>
+
+            {launchedMint && (
+              <div style={{ fontSize: 11, color: 'var(--gold)', marginBottom: 12, fontFamily: 'monospace', wordBreak: 'break-all' }}>
+                Mint: {launchedMint}
+              </div>
+            )}
 
             {launchpadMsg.text && (
               <pre style={{ fontSize: 12, color: launchpadMsg.err ? 'var(--red)' : 'var(--green)', whiteSpace: 'pre-wrap' }}>{launchpadMsg.text}</pre>
@@ -720,34 +1486,100 @@ export default function App() {
 
         {/* ═══════════════════════ WALLET ═══════════════════════ */}
         {tab === 'wallet' && (
-          <section className="card">
-            <SectionTitle icon="👛" title="Wallet Connection" />
-            {!wallet ? (
-              <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-                <button className="btn btn-gold" disabled={walletLoading} onClick={() => connectWallet('phantom')}>
-                  {walletLoading ? 'Connecting…' : 'Connect Phantom'}
-                </button>
-                <button className="btn btn-obsidian" disabled={walletLoading} onClick={() => connectWallet('solflare')}>
-                  {walletLoading ? 'Connecting…' : 'Connect Solflare'}
-                </button>
-              </div>
-            ) : (
+          <>
+            <section className="card">
+              <SectionTitle icon="👛" title="Wallet Connection" />
+              {!wallet ? (
+                <>
+                  <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+                    {WALLET_TYPES.map((type) => {
+                      const avail = availableWallets.includes(type)
+                      return (
+                        <button key={type} className={avail ? 'btn btn-gold' : 'btn btn-obsidian'} disabled={walletLoading} onClick={() => connectWallet(type)}>
+                          {walletLoading ? 'Connecting…' : `${type.charAt(0).toUpperCase()}${type.slice(1)}${avail ? ' ✓' : ''}`}
+                        </button>
+                      )
+                    })}
+                  </div>
+                  <p style={{ fontSize: 11, color: 'var(--muted)' }}>
+                    ✓ = wallet extension detected in this browser. Phantom, Solflare, Backpack and Glow
+                    supported via Wallet Standard injection. If no wallet shows ✓, open ACHILLES inside
+                    the wallet's in-app browser (phantom.app → browser).
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div className="grid" style={{ marginBottom: 16 }}>
+                    <Stat label="Address" value={truncateAddress(wallet, 12, 8)} hint={walletType} />
+                    <Stat label="SOL Balance" value={balance != null ? `${balance.toFixed(4)} SOL` : '—'} hint="native" />
+                    <Stat label="Network" value="MAINNET" hint="api.mainnet-beta.solana.com" />
+                    <Stat label="Chain Slot" value={chainStatus?.slot || '—'} hint={chainStatus?.ok ? `v${chainStatus.version}` : 'rpc down'} />
+                  </div>
+                  <button className="btn btn-red" onClick={handleDisconnect}>Disconnect</button>
+                </>
+              )}
+            </section>
+
+            {wallet && (
               <>
-                <div className="grid" style={{ marginBottom: 16 }}>
-                  <Stat label="Address" value={truncateAddress(wallet, 12, 8)} hint={walletType} />
-                  <Stat label="SOL Balance" value={balance != null ? `${balance.toFixed(4)} SOL` : '—'} hint="native" />
-                  <Stat label="Network" value={buybackConfig.rpcUrl.includes('mainnet') ? 'MAINNET' : 'CUSTOM'} hint={buybackConfig.rpcUrl} />
-                </div>
-                <button className="btn btn-red" onClick={disconnectWallet}>Disconnect</button>
+                <section className="card">
+                  <SectionTitle icon="🪙" title={`Token Holdings (${holdings.length})`} />
+                  {holdings.length === 0 ? (
+                    <p style={{ fontSize: 12, color: 'var(--muted)' }}>No SPL / Token-2022 tokens found on this wallet.</p>
+                  ) : (
+                    <table>
+                      <thead><tr><th>Mint</th><th>Amount</th><th>Decimals</th></tr></thead>
+                      <tbody>
+                        {holdings.map((h) => (
+                          <tr key={h.mint}>
+                            <td style={{ fontFamily: 'monospace', fontSize: 11 }}>{truncateAddress(h.mint, 10, 8)}</td>
+                            <td>{h.uiAmount?.toLocaleString(undefined, { maximumFractionDigits: 4 })}</td>
+                            <td>{h.decimals}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </section>
+
+                <section className="card">
+                  <SectionTitle icon="⛓" title="On-Chain Activity (last 15)" />
+                  {activity.length === 0 ? (
+                    <p style={{ fontSize: 12, color: 'var(--muted)' }}>No recent transactions.</p>
+                  ) : (
+                    <div className="evlog">
+                      {activity.map((s) => (
+                        <div key={s.signature} className={`ev ${s.err ? 'err' : ''}`}>
+                          <span style={{ color: 'var(--muted)' }}>{s.blockTime ? formatTime(s.blockTime) : '—'}</span>{' '}
+                          <span style={{ fontFamily: 'monospace', fontSize: 10 }}>{s.signature.slice(0, 24)}…</span>
+                          {s.err && <span style={{ color: 'var(--red)', marginLeft: 8 }}>FAILED</span>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
               </>
             )}
-            <p style={{ marginTop: 16, fontSize: 12, color: 'var(--muted)' }}>
-              Wallet connection uses direct browser injection (window.solana / window.solflare).
-              No adapter libraries required. Works with Phantom, Solflare, and any wallet that
-              injects into the browser window.
-            </p>
-          </section>
+          </>
         )}
+
+        {/* ═══════════════════════ SWAP ═══════════════════════ */}
+        {tab === 'swap' && (
+          <SwapPanel wallet={wallet} walletProvider={walletProvider} />
+        )}
+
+        {/* ═══════════════════════ WATCHLIST ═══════════════════════ */}
+        {tab === 'watchlist' && (
+          <WatchlistPanel
+            trending={trending?.pools || []}
+            signals={signals?.signals || []}
+            selectedPool={selectedPool}
+            onSelectPool={(pool) => { setSelectedPool(pool); setSelectedSymbol(pool); setTab('charts') }}
+          />
+        )}
+
+        {/* ═══════════════════════ TRADE ═══════════════════════ */}
+        {tab === 'trade' && <TradePanel wallet={wallet} />}
 
         {/* ═══════════════════════ FEED ═══════════════════════ */}
         {tab === 'feed' && (
@@ -757,8 +1589,8 @@ export default function App() {
             <table>
               <thead><tr><th>Symbol</th><th>Price</th><th>5m</th><th>1h</th><th>Vol</th><th>Surge</th><th>Trades</th><th>Liq</th><th>MCap</th></tr></thead>
               <tbody>
-                {feed?.tokens?.slice(0, 50).map((t, i) => (
-                  <tr key={`${t.symbol}`} style={{ background: t.interesting ? 'rgba(255, 179, 0, 0.03)' : 'transparent' }}>
+                {feed?.tokens?.slice(0, 50).map((t) => (
+                  <tr key={t.symbol} style={{ background: t.interesting ? 'rgba(255, 179, 0, 0.03)' : 'transparent' }}>
                     <td>{t.symbol}</td>
                     <td>${t.priceUsd?.toFixed(6)}</td>
                     <td><PnlValue value={t.chg5m} /></td>
@@ -780,100 +1612,16 @@ export default function App() {
 
         {/* ═══════════════════════ SETTINGS ═══════════════════════ */}
         {tab === 'settings' && (
-          <>
-            <section className="card">
-              <SectionTitle icon="⚙" title="General Settings" />
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14 }}>
-                <div>
-                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>BRIDGE URL</label>
-                  <input defaultValue="http://127.0.0.1:8787" placeholder="Bridge URL" />
-                </div>
-                <div>
-                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>POLLING INTERVAL (ms)</label>
-                  <input type="number" defaultValue={3000} min={500} step={500} />
-                </div>
-                <div>
-                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>MAX POSITIONS</label>
-                  <input type="number" defaultValue={3} min={1} max={10} />
-                </div>
-                <div>
-                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>AUTO-RESUME ON RESTART</label>
-                  <select defaultValue="yes">
-                    <option value="yes">Yes</option>
-                    <option value="no">No</option>
-                  </select>
-                </div>
-              </div>
-              <div style={{ marginTop: 16, display: 'flex', gap: 10 }}>
-                <button className="btn btn-gold">Save Settings</button>
-                <button className="btn btn-obsidian">Reset to Defaults</button>
-              </div>
-            </section>
-
-            <section className="card">
-              <SectionTitle icon="🎨" title="UI Settings" />
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 14 }}>
-                <div>
-                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>THEME</label>
-                  <select defaultValue="cyberpunk">
-                    <option value="cyberpunk">Gold / Obsidian Cyberpunk</option>
-                    <option value="dark">Dark</option>
-                    <option value="light">Light</option>
-                  </select>
-                </div>
-                <div>
-                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>COMPACT MODE</label>
-                  <select defaultValue="no">
-                    <option value="no">No</option>
-                    <option value="yes">Yes</option>
-                  </select>
-                </div>
-                <div>
-                  <label style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1 }}>SCANLINES</label>
-                  <select defaultValue="on">
-                    <option value="on">On</option>
-                    <option value="off">Off</option>
-                  </select>
-                </div>
-              </div>
-            </section>
-
-            <section className="card">
-              <SectionTitle icon="🔐" title="Security" />
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <label className="toggle">
-                  <input type="checkbox" defaultChecked />
-                  <span className="tk" />
-                  <span className="tlab">Require wallet confirmation for trades</span>
-                </label>
-                <label className="toggle">
-                  <input type="checkbox" defaultChecked />
-                  <span className="tk" />
-                  <span className="tlab">Anti-top gate (NEVER buy the top)</span>
-                </label>
-                <label className="toggle">
-                  <input type="checkbox" defaultChecked />
-                  <span className="tk" />
-                  <span className="tlab">Dump ban — sell pressure exit</span>
-                </label>
-                <label className="toggle">
-                  <input type="checkbox" defaultChecked />
-                  <span className="tk" />
-                  <span className="tlab">Paper mode (wallet stays offline during training)</span>
-                </label>
-              </div>
-            </section>
-
-            <section className="card">
-              <SectionTitle icon="📦" title="About" />
-              <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                <p>ACHILLES v1.0 — Unified Trading + Wallet + Buyback Command Center</p>
-                <p>Built with React 18 + Vite + Electron + Capacitor</p>
-                <p>Gold/Obsidian Cyberpunk UI with Roman Coin branding</p>
-                <p>Connects to APEX-SOL bridge at http://127.0.0.1:8787</p>
-              </div>
-            </section>
-          </>
+          <section className="card">
+            <SectionTitle icon="⚙" title="About" />
+            <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.8 }}>
+              <p>ACHILLES v2.0 — Trading + Wallet + Buyback + Market Command Center</p>
+              <p>React 18 + Vite + Electron + Capacitor · Gold/Obsidian cyberpunk</p>
+              <p>APEX-SOL bridge: http://127.0.0.1:8787 · Shared brain + on-chain knowledge: http://127.0.0.1:8788</p>
+              <p>Market data: DexScreener + GeckoTerminal (no API keys required)</p>
+              <p>Read-only by default — every trade tx is signed by your connected wallet.</p>
+            </div>
+          </section>
         )}
 
       </main>

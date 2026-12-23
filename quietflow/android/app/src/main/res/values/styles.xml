@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="AppTheme" parent="android:Theme.Material">
+    <style name="AppTheme" parent="Theme.AppCompat.NoActionBar">
     </style>
 
-    <style name="AppTheme.NoActionBar" parent="android:Theme.Material">
+    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.NoActionBar">
     </style>
 
-    <style name="AppTheme.NoActionBarLaunch" parent="android:Theme.Material">
+    <style name="AppTheme.NoActionBarLaunch" parent="Theme.AppCompat.NoActionBar">
         <item name="android:windowBackground">@drawable/splash</item>
     </style>
 </resources>
